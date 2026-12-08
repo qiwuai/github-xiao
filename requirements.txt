@@ -1,0 +1,55 @@
+# =============================================================================
+# East Money GuBa crawler - Python dependencies
+# Target environment: Windows + conda + CPython 3.8 (cp38)
+# Code: crawler.py / guba_parser.py / mongodb.py / main.py (v1.6.0)
+#
+# Install:
+#     python -m pip install -r requirements.txt
+#
+# Python 3.8 reached end-of-life in Oct 2024. Newer releases of several of these
+# packages require Python 3.9+, so the pins below are the last versions verified
+# to support 3.8 (checked against each project's requires_python metadata).
+# On Python 3.11/3.12 you can use current releases instead of these pins.
+#
+# NOTE: this file is deliberately ASCII-only. pip decodes requirements files
+# using the system locale (GBK on zh-CN Windows), so non-ASCII bytes here cause
+# "UnicodeDecodeError: 'gbk' codec can't decode...". Keep it ASCII.
+# =============================================================================
+
+# --- Direct imports ----------------------------------------------------------
+# crawler.py:   from selenium import webdriver
+selenium==4.27.1
+# mongodb.py:   from pymongo import MongoClient
+pymongo==4.9.2
+# crawler.py:   import pandas as pd
+pandas==2.0.3
+
+# --- Required by pandas on Python 3.8 ----------------------------------------
+numpy==1.24.4
+python-dateutil==2.9.0.post0
+pytz==2024.2
+tzdata==2024.2
+
+# --- Already present in this environment --------------------------------------
+# Kept commented out so pip cannot downgrade them; they already satisfy the
+# constraints declared by selenium:
+#   urllib3==2.2.3            selenium requires urllib3[socks]<3,>=1.26
+#   certifi==2025.7.14        selenium requires >=2021.10.8
+#   websocket-client==1.8.0   selenium requires ~=1.8
+#   idna / charset-normalizer / requests  (used indirectly)
+#
+# pip will additionally pull these transitive dependencies automatically:
+#   from selenium: trio, trio-websocket, sortedcontainers, outcome, sniffio,
+#                  h11, attrs, wsproto, PySocks, typing_extensions
+#   from pymongo:  dnspython (<3.0.0)
+
+# --- Prerequisites that pip cannot install ------------------------------------
+# 1. Chrome browser must be installed. selenium 4.27 bundles Selenium Manager,
+#    which downloads a matching chromedriver on first run, so the manual
+#    chromedriver download described in README is no longer needed (network
+#    access required, otherwise put chromedriver.exe on PATH).
+# 2. MongoDB running on localhost:27017 with databases "post_info" and
+#    "comment_info".
+# 3. pymongo 4.9.2 carries security advisories fixed in 4.18.x, which requires
+#    Python 3.9+. They affect GridFS, client-side field level encryption and
+#    untrusted BSON parsing -- none used by this project, so risk is negligible.

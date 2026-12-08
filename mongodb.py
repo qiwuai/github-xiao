@@ -1,0 +1,60 @@
+from pymongo import MongoClient
+from pymongo.errors import BulkWriteError
+
+
+class MongoAPI(object):
+
+    def __init__(self, db_name: str, collection_name: str, host='localhost', port=27017):
+        self.host = host
+        self.port = port
+        self.db_name = db_name
+        self.collection = collection_name
+        self.client = MongoClient(host=self.host, port=self.port)
+        self.database = self.client[self.db_name]
+        self.collection = self.database[self.collection]
+
+    def insert_one(self, kv_dict):
+        self.collection.insert_one(kv_dict)
+
+    def insert_many(self, li_dict):
+        try:
+            self.collection.insert_many(li_dict, ordered=False)
+        except BulkWriteError:
+            pass
+
+    def find_one(self, query1, query2):
+        return self.collection.find_one(query1, query2)
+
+    def find(self, query1, query2):
+        return self.collection.find(query1, query2)
+
+    def find_first(self):
+        return self.collection.find_one(sort=[('_id', 1)])
+    
+    def find_last(self):
+        return self.collection.find_one(sort=[('_id', -1)])
+
+    def count_documents(self):
+        return self.collection.count_documents({})
+
+    def existing_ids(self, ids):
+        """返回给定 _id 中已经存在的部分，用于断点续爬时跳过已采集数据。"""
+        ids = list(ids)
+        if not ids:
+            return set()
+        cursor = self.collection.find({'_id': {'$in': ids}}, {'_id': 1})
+        return {doc['_id'] for doc in cursor}
+
+    def get_progress(self, key):
+        """读取采集进度（保存在同库的 _crawl_progress 集合里）。"""
+        return self.database['_crawl_progress'].find_one({'_id': key}) or {}
+
+    def set_progress(self, key, **fields):
+        """写入采集进度。"""
+        self.database['_crawl_progress'].update_one({'_id': key}, {'$set': fields}, upsert=True)
+
+    def update_one(self, kv_dict):
+        self.collection.update_one(kv_dict, {'$set': kv_dict}, upsert=True)
+
+    def drop(self):
+        self.collection.drop()
