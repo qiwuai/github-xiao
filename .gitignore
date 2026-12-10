@@ -15,4 +15,6 @@ env/
 # Exported data & local logs
 *.csv
 *.log
+logs/
 .env
+.last_task.json

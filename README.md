@@ -1,145 +1,151 @@
 # 东方财富股吧爬虫
 
-## 项目介绍
+> 本项目基于 [zcyeee/EastMoney_Crawler](https://github.com/zcyeee/EastMoney_Crawler) 架构重构与增强。
 
-该项目使用 selenium 模拟用户操作抓取股吧 **发帖** 和 **评论** 数据（允许多线程同时抓取多支股票的相关信息），并将抓取到的数据储存到 MongoDB 中，方便后续使用。
+基于 Selenium 与 MongoDB 的东方财富股吧定向数据采集工具，支持普通个股（6 位股票代码）与指数吧（如上证指数吧 `zssh000001`、深证成指吧 `zssz399001`）的**发帖列表**、**帖子正文**及**一/二级评论**采集。
 
-附加说明：非科班新手第一次写爬虫，代码效率一般（比如未使用 redis 做消息队列等等），适合新手入门或小规模爬取（本地环境运行时，爬取百万条及以下数据的耗时尚可接受）。以后若有能力与时间会对代码进行迭代维护，提高爬取效率，同时欢迎各位大佬提 [issue](https://github.com/zcyeee/EastMoney_Crawler/issues)。
+## 核心特性
 
-## 主要功能
+- **交互式菜单 + 一键续跑**：运行 `python main.py` 按提示操作，无需修改源码；自动记录上次任务设置到 `.last_task.json`，中途中断后直接按回车或执行 `python main.py -r` 即可一键继续。
+- **高效内嵌 JSON 解析**：列表页直接解析内嵌 `var article_list`（单次请求获取 80 条含精确到秒时间的元数据），详情页解析 `var post_article` 提取纯文本正文；提供“仅列表”与“列表 + 正文”两种模式，支持先采列表、后续按日期自动回填缺失正文。
+- **二分定位与双页边界确认**：按日期区间采集时通过倍增 + 二分查找自动定位起始页，剔除置顶老帖干扰，并在起始页与结束边界进行双页交叉核验。
+- **区间化断点续采 + 二分空洞自愈**：采集进度以已覆盖时间闭区间列表持久化在 `_crawl_progress` 中；启动时对数据库执行毫秒级二分空洞检测，若发现断档空洞会自动修正进度并纳入补采队列。
+- **登录态复用与人工介入接管**：支持通过内置登录流程持久化 Chrome 配置目录以减少滑块验证；遇到风控拦截时自动暂停并提示人工处理后继续（多线程下自动加锁串行交互）。
+- **幂等存储与工程化工具**：帖子与评论均具备确定性幂等主键，自动创建常用索引；日志滚动写入 `logs/crawler.log`；内置二分空洞体检脚本与流式 CSV 导出脚本。
 
-1. 爬取指定股票股吧中的**发帖信息**，包括帖子标题，浏览量，评论数，帖子链接，发帖时间 (YYYY-MM-DD, HH: MM)，发帖人，以 `post_XXXXXX` 为集合名储存到 MongoDB 中。
+## 项目结构
 
-2. 爬取指定时间范围中股吧帖子下的**评论信息**，包括评论内容，是一级或二级评论，点赞数，发帖时间 (YYYY-MM-DD, HH: MM)，以 `comment_XXXXXX` 为集合名储存到 MongoDB 中。
+| 文件 | 说明 |
+| --- | --- |
+| `main.py` | 交互式启动入口，支持 4 种采集模式、登录会话保存及 `--resume` 一键续跑 |
+| `crawler.py` | 核心采集模块，包含 `PostCrawler`、`CommentCrawler`、`PostDetailCrawler` 与滚动日志配置 |
+| `guba_parser.py` | 纯解析模块，负责内嵌 JSON 提取、HTML 转纯文本、数值单位换算与评论幂等键生成 |
+| `driver_factory.py` | Chrome / chromedriver 统一工厂，集中管理反自动化参数与 `stealth.min.js` UTF-8 缓存注入 |
+| `mongodb.py` | MongoDB 连接池封装、幂等批量写入、自动建索引、区间进度管理及二分空洞检测 |
+| `check_data.py` | 数据体检脚本，查看库内集合统计并执行二分日期空洞扫描 |
+| `export_csv.py` | 游标流式导出 CSV（UTF-8 BOM，Excel 直接打开不乱码，支持百万级数据低内存导出） |
+| `smoke_test.py` / `comment_test.py` | 发帖与评论最小冒烟测试脚本 |
+| `tests/test_core.py` | 核心解析、区间续采、二分空洞检测与任务记忆单元测试 |
+| `stealth.min.js` | 通过 CDP 注入的反自动化检测脚本 |
 
-3. 可以通过 `post_XXXXXX` 下的 `_id` 与 `comment_XXXXXX` 下的 `post_id` 建立映射关系，对帖子标题和评论内容进行匹配。
+## 环境准备
 
-## 文件介绍
+### 1. 安装 Python 依赖
 
-- `main.py` : 主程序，直接在里面调用函数即可开始抓取数据。
+支持 Python 3.8+，项目仅依赖 `selenium` 与 `pymongo`：
 
-- `crawler.py` : 爬虫主体，包含了 `PostCrawler` 和 `CommentCrawler` 两个类，负责抓取帖子和评论的信息。
-
-- `guba_parser.py` : 解析器，包含了 `PostParser` 和 `CommentParser` 两个类，负责解析帖子和评论的网页源码。（原名为 `parser.py`，因与 Python 3.9 及更早版本的内置模块 `parser` 重名而改名）
-
-- `mongodb.py` : 数据库接口，包含了 `MongoAPI` 类，负责建立与本地数据库的连接并实现基础操作。
-
-- `stealth.min.js` : 一个 javascript 文件，用来抹掉 selenium 中的自动化特征。
-
-## 爬取逻辑
-
-### a. 爬取帖子信息
-
-1. 设定需要爬取的股吧帖子和页数范围后，爬虫将会爬取从 `start_page` 到第 `end_page` 页的所有帖子信息，包括标题、评论个数、浏览量、发帖时间和帖子对应的跳转链接（非股吧帖子的链接将会被剔除），以 `post_XXXXXX` 为名保存到本地名为 `post_info` 的数据库中（后续爬取对应股票的评论信息需要用到这一步的数据）。
-
-2. 注意保存的时间为发帖时间，而非更新时间。而如何确立发帖时间年份的函数集成在了 `PostParser` 类（不是通过访问帖子跳转链接获取），其中还有一些特殊情况的处理，不在此赘述。
-
-3. 当爬取帖子到 660 页左右时，一般会被限制访问，此时程序会自动退出 `webdriver` 并重新实例一个继续爬取。（ps: 暂时只知道这个解决方法，试过清理 cookies 和更改 user-agent，并不管用orz）
-
-### b. 爬取评论信息
-
-1. **爬取评论信息一定要等帖子信息爬取完之后才可以进行**，因为要用到帖子对应的跳转链接，和该帖子是否有评论的信息（没有评论的帖子会从爬取列表中剔除，节省时间）。
-
-2. 输入 `start_date` 和 `end_date` 后，会自动从集合 `post_XXXXXX` 中筛选出该时间范围内且评论数不为零的帖子链接，爬取这些帖子下的一级评论、二级评论（ `sub_comment` 为 1 代表是二级评论，0 代表一级评论）、点赞数和评论时间，以 `comment_XXXXXX` 为名保存到本地名为 `comment_info` 的数据库中。
-
-3. 对于无法显示的违规评论，会自动略过该帖。有时帖子评论未能成功加载，则会在 0.2s 后刷新网页，若依旧加载失败，也会略过该帖子。
-
-4. 在爬取的时候会显示爬取页数和完成进度。若爬虫中途中断，会显示需要爬取的 `_id` 范围和出错的 `id` 值，可通过 `find_by_id` 方法从上次终止的地方接着抓取评论数据。
-
-## 使用步骤
-
-### 1. 下载代码
-
-可以直接 `git clone` 或 `Download ZIP` ，或者点击 [release](https://github.com/zcyeee/EastMoney_Crawler/releases) 下载。
-
-### 2. MongoDB 安装
-
-若没有 MongoDB，需要先下载，mac 推荐直接使用 `homebrew` 进行安装（[官网教程](https://www.mongodb.com/docs/manual/tutorial/install-mongodb-on-os-x/)）。
-
-安装后记得在终端中启动 MongoDB，命令如下：
+```bash
+python -m pip install -r requirements.txt
 ```
-brew services start mongodb-community@5.0
+
+### 2. 启动 MongoDB
+
+确保本地（或远程）MongoDB 服务正常运行。默认连接 `localhost:27017`，可通过环境变量覆盖：
+
+```bash
+# Windows PowerShell 示例
+$env:MONGO_HOST = "localhost"
+$env:MONGO_PORT = "27017"
+# 或直接使用连接串（优先级更高，支持鉴权）
+$env:MONGO_URI  = "mongodb://user:pass@localhost:27017"
 ```
-如果 MongoDB 运行在本地计算机上，而且也没有修改端口或者添加用户名及密码，那么不需要进行任何操作；若有更改，则需在 `mongodb.py` 中修改对应参数。
 
-最后在 MongoDB 中**创建两个名为 `post_info` 和 `comment_info` 的数据库**，分别用来储存 **发帖信息** 和 **评论信息**。
+采集数据将自动写入 `post_info`（帖子）与 `comment_info`（评论）数据库，并在首次运行时自动创建索引。
 
-### 3. Webdriver 安装
+### 3. 配置 Chrome 与 chromedriver
 
-在电脑上下载 `Chromedriver` ，版本需要与 `Chrome` 一致，安装教程见 [Chromedriver (mac)](https://zhuanlan.zhihu.com/p/657757693)，[Chromedriver (win)](https://blog.csdn.net/weixin_45109684/article/details/117650036)。
+`driver_factory.py` 默认读取内置路径；若路径不存在，Selenium 4 会自动通过 Selenium Manager 管理驱动。推荐将专用便携版 Chrome 与同大版本 chromedriver 路径通过环境变量指定：
 
-~~下载历史版本的 `Chrome` / `Chromedriver`，可以前往 [Chrome 历史版本下载](https://vikyd.github.io/download-chromium-history-version/#/)。~~（不推荐，貌似停止更新了）
-
-下载测试版本的 `Chrome` / `Chromedriver`，可以前往 [Chrome 测试版本下载](https://googlechromelabs.github.io/chrome-for-testing/#dev)。（推荐）
-
-ps：推荐电脑上装两个 Chrome，平时使用的那一个自动更新，而测试版专门给 webdriver 使用，可以有效避免因为浏览器自动更新导致 webdriver 需要重新下载对应版本的问题。
-
-> **本项目的做法**：`driver_factory.py` 统一指定 Chrome 与 chromedriver 的路径，默认指向便携版 `F:\work\chrome`（Chrome 160.0.8171.0 + 同版本 chromedriver），因此不需要把 chromedriver 放进 PATH，也不会去调用系统里安装的 Chrome。换机器时改该文件里的两个默认值，或设置环境变量 `CHROME_BINARY` / `CHROMEDRIVER` 覆盖即可。**Chrome 与 chromedriver 的大版本必须一致**，否则 chromedriver 会以 `session not created` 拒绝启动。
-
-### 4. 运行 main.py
-
-进入主程序 `main.py` ，安装没有安装的包，对参数进行修改（ `main.py` 中有相关参数的解释）即可开始爬取（**注意在爬取评论信息前需要先爬取发帖信息**）。
-
-a. 爬取发帖信息参数设置示例:
+```bash
+# Windows PowerShell 示例
+$env:CHROME_BINARY     = "F:\work\chrome\chrome-win64\chrome.exe"
+$env:CHROMEDRIVER      = "F:\work\chrome\chromedriver-win64\chromedriver.exe"
+$env:CHROME_PROFILE    = "F:\work\chrome\profile"
+# 可选：自定义 User-Agent（默认使用浏览器原生 UA）
+$env:CHROME_USER_AGENT = ""
 ```
-thread1 = threading.Thread(target=post_thread, args=('000333', 1, 500))  # 设置想要爬取的股票代码和页数范围
-thread2 = threading.Thread(target=post_thread, args=('000729', 1, 500))  # 可同时进行多个线程
+
+## 使用指南
+
+### 1. 启动交互式爬虫
+
+```bash
+python main.py
 ```
-第一个参数为 `stock_symbol` ，第二个参数为 `start_page`，第三个参数为 `end_page` 。`thread1` 表示爬取 `000333` 股吧从第 1 页到第 500 页的帖子信息。 
 
-b. 爬取评论信息参数设置示例：
+主菜单功能如下：
+1. **爬发帖信息（按页码）**：按起始页 ~ 结束页批量采集帖子元数据。
+2. **爬评论信息（按日期范围）**：从已入库帖子中筛选 `comment_num > 0` 的帖子抓取一级与二级评论。
+3. **续爬评论（按 `_id` 范围）**：按帖子 `_id` 区间定点续采评论。
+4. **爬帖子完整数据（按日期范围）**：推荐模式，自动二分定位起始页，支持“仅列表”与“列表 + 正文”两种方式。
+5. **登录（保存会话）**：打开浏览器手动登录东方财富，会话保存在配置目录中供后续采集复用。
+6. **一键继续 / 重跑上次任务**：免填参数直接按 `.last_task.json` 继续；若上次任务中途中断，打开菜单直接按回车即可启动。
+
+命令行零交互一键续跑：
+
+```bash
+python main.py -r
+# 或
+python main.py --resume
 ```
-thread1 = threading.Thread(target=comment_thread_date, args=('000333', '2020-01-01', '2023-12-31'))
-thread2 = threading.Thread(target=comment_thread_date, args=('000729', '2020-01-01', '2023-12-31'))
+
+### 2. 数据体检与空洞检测
+
+```bash
+# 扫描所有集合概况与日期空洞
+python check_data.py
+
+# 指定集合与日期范围做二分空洞检测
+python check_data.py post_zssh000001 2023-01-01 2023-12-31
 ```
-第一个参数为 `stock_symbol` ，第二个参数为 `start_date` ，第三个参数为 `end_date` 。`thread1` 表示爬取 `2020-01-01` 到 `2023-12-31` 范围中 `000333` 股吧帖子下的评论信息。
 
-**注意：确保设置爬取的 comment 的日期范围是已经爬取了的 post 信息的日期范围的子集！**（否则会报错 [KeyError: 'post_url'](https://github.com/zcyeee/EastMoney_Crawler/issues/11)）
+### 3. 流式导出 CSV
 
-### 5. 查看数据
+```bash
+python export_csv.py                       # 默认导出 post_000333
+python export_csv.py post_zssh000001       # 导出为 post_zssh000001.csv
+python export_csv.py comment_000333 out.csv
+```
 
-爬取成功后，帖子相关信息以 `post_XXXXXX` 为集合名储存在 `post_info` 数据库中，评论相关信息以 `comment_XXXXXX` 为集合名储存在 `comment_info` 数据库中。
+### 4. 运行测试
 
-## 踩过的坑
+```bash
+# 运行全部单元测试（无需启动浏览器或连接线上站点）
+python -m unittest discover -s tests -v
 
-1. 在设置 webdriver 时，**不要设置 options.add_argument('blink-settings=imagesEnabled=false') 来取消加载网页的图片**。这样确实会极大地提升爬取速度，但也许爬虫特征太明显了，东方财富会把你的 IP 拉黑，所有访问的网页都会跳转到方正证券吧。不过 IP 拉黑貌似不是永久的，过了一个小时左右就把我放出来了（误 orz
+# 最小冒烟测试（实际抓取 000333 第 1 页）
+python smoke_test.py
+```
 
-2. **有一些帖子不是股吧官方的**（少数），底下的评论格式会不一样，因此本项目剔除了这部分帖子（占比较少不会造成太大影响）。
+## 数据表结构
 
-3. **发帖界面上只有月份和日期**，没有年份这一信息，所以需要自己来处理判断年份。需要注意的是 **问董秘** 这一栏目显示的是最后更新的时间，而帖子的排序是按照发帖时间来的（应该是一个 BUG），需要特殊处理一下。
+### 帖子集合：`post_info.post_{symbol}`
 
-4. 部分热度较高的帖子的评论区会分为 **热门评论** 和 **全部评论**，在定位网页元素的时候需要注意一下，避免爬取到重复评论。
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `_id` | int | 帖子唯一 ID（业务主键，幂等去重） |
+| `post_title` | string | 帖子标题 |
+| `post_content` | string | 帖子纯文本正文（仅“列表 + 正文”模式包含） |
+| `content_status` | string | 正文状态：`ok`（已抓正文）或 `skipped`（仅列表，可后续自动回填） |
+| `post_date` | string | 发帖日期 `YYYY-MM-DD` |
+| `post_time` | string | 发帖时间 `HH:MM:SS` |
+| `post_publish_time` | string | 完整发帖时间 `YYYY-MM-DD HH:MM:SS` |
+| `post_view` | int | 阅读数（数值型） |
+| `comment_num` | int | 评论数（数值型） |
+| `post_author` | string | 发帖人昵称 |
+| `post_url` | string | 帖子详情页链接 |
+| `bar_name` / `origin_bar` | string | 股吧名称与来源吧代码 |
+| `crawled_at` | datetime | 采集入库时间 |
 
+### 评论集合：`comment_info.comment_{symbol}`
 
-## 附录
-
-1. 股吧发帖界面
-
-<p align="center">
-  <img src="image/发帖界面.png" width="75%">
-</p>
-
-2. 股吧评论界面
-
-<p align="center">
-  <img src="image/评论界面.png" width="75%">
-</p>
-
-3. 爬取进度与报错提醒（报错不会中断爬取）
-
-<p align="center">
-<img src="image/进度展示.jpg" width="60%"> 
-</p>
-<p align="center">
-<img src="image/报错展示.jpg" width="60%">
-</p>
-
-5. 爬取结果（**发帖信息** 和 **评论信息**）
-
-<p align="center">
-<img src="image/发帖信息.png" width="95%"> 
-</p>
-<p align="center">
-<img src="image/评论信息.png" width="95%">
-</p>
-
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `_id` / `comment_key` | string | 确定性幂等主键（优先使用原生 `reply_id`，重跑不重复） |
+| `post_id` | int | 关联 `post_info.post_{symbol}._id` |
+| `comment_content` | string | 评论内容 |
+| `comment_like` | int | 点赞数（数值型） |
+| `comment_date` | string | 评论日期 |
+| `comment_time` | string | 评论时间 `HH:MM` |
+| `sub_comment` | int | 层级标记：`0` 一级评论，`1` 二级评论 |
+| `crawled_at` | datetime | 采集入库时间 |

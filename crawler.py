@@ -1,211 +1,460 @@
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-import gzip
+# -*- coding: utf-8 -*-
+"""东方财富股吧核心采集模块：发帖列表（按页）、评论采集（按日期/_id）、完整帖子数据（按日期区间）。"""
+from datetime import datetime
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+import random
+import re
 import threading
 import time
-import random
-import urllib.request
-import pandas as pd
-import os
-from datetime import datetime
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, UnexpectedAlertPresentException
+from typing import Dict, List, Optional, Tuple
 
-from mongodb import MongoAPI
-from guba_parser import PostParser
-from guba_parser import CommentParser
-from guba_parser import extract_post_article
-from guba_parser import extract_article_list
-from guba_parser import html_to_text
+from selenium.common.exceptions import (
+    TimeoutException,
+    UnexpectedAlertPresentException,
+    WebDriverException,
+)
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
 from driver_factory import create_driver
+from guba_parser import (
+    CommentParser,
+    PostParser,
+    extract_article_list,
+    extract_post_article,
+    html_to_text,
+)
+from mongodb import MongoAPI, shift_date
+
+# 多线程下串行化终端人工介入提示，防止多个线程同时调用 input() 争抢标准输入
+_SUPERVISE_LOCK = threading.Lock()
+_LOGGING_INITIALIZED = False
+_LOGGING_LOCK = threading.Lock()
+
+
+def setup_logging() -> logging.Logger:
+    """初始化控制台 + 滚动文件日志（UTF-8 编码，保存在项目 logs/crawler.log）。"""
+    global _LOGGING_INITIALIZED
+    root_logger = logging.getLogger('eastmoney_crawler')
+    with _LOGGING_LOCK:
+        if _LOGGING_INITIALIZED:
+            return root_logger
+        root_logger.setLevel(logging.INFO)
+        root_logger.propagate = False
+
+        console_fmt = logging.Formatter('[%(asctime)s] %(message)s', datefmt='%H:%M:%S')
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(logging.INFO)
+        console_handler.setFormatter(console_fmt)
+        root_logger.addHandler(console_handler)
+
+        log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            file_fmt = logging.Formatter(
+                '%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s',
+                datefmt='%Y-%m-%d %H:%M:%S',
+            )
+            file_handler = RotatingFileHandler(
+                os.path.join(log_dir, 'crawler.log'),
+                maxBytes=5 * 1024 * 1024,
+                backupCount=5,
+                encoding='utf-8',
+            )
+            file_handler.setLevel(logging.INFO)
+            file_handler.setFormatter(file_fmt)
+            root_logger.addHandler(file_handler)
+        except OSError as exc:
+            root_logger.warning('无法创建日志目录 %s，仅输出到控制台: %s', log_dir, exc)
+
+        _LOGGING_INITIALIZED = True
+    return root_logger
+
+
+logger = setup_logging()
+
+
+def _safe_create_driver(symbol: str, page_load_timeout: int = 45):
+    """创建浏览器：若持久化 profile 目录被其他线程/窗口占用，自动回退到临时配置。"""
+    try:
+        driver = create_driver(persist_profile=True)
+    except Exception as exc:
+        logger.warning('%s: 登录配置目录被占用或无法启动（%s），改用临时浏览器配置', symbol, exc)
+        driver = create_driver(persist_profile=False)
+    driver.set_page_load_timeout(page_load_timeout)
+    return driver
+
+
+def _safe_quit_driver(driver) -> None:
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+
+
+def _parse_articles_from_payload(payload: dict, symbol: str) -> Tuple[List[dict], int, str]:
+    """将 var article_list JSON 载荷转换为标准帖子文档列表、(total_pages, bar_name)。"""
+    count = int(payload.get('count') or 0)
+    total_pages = max(1, (count + 79) // 80) if count > 0 else 0
+    bar_name = payload.get('bar_name') or ''
+    posts: List[dict] = []
+
+    for item in payload.get('re') or []:
+        if item.get('post_top_status'):
+            continue  # 剔除置顶帖（广告/公告）
+        if not item.get('stockbar_code'):
+            continue  # 剔除财富号等非本吧常规帖
+        stamp = (item.get('post_publish_time') or '').strip()
+        if len(stamp) < 19:
+            continue
+        try:
+            post_id = int(item.get('post_id'))
+        except (TypeError, ValueError):
+            continue
+        posts.append({
+            '_id': post_id,
+            'post_title': (item.get('post_title') or '').strip(),
+            'post_date': stamp[:10],
+            'post_time': stamp[11:19],
+            'post_publish_time': stamp,
+            'post_view': int(item.get('post_click_count') or 0),
+            'comment_num': int(item.get('post_comment_count') or 0),
+            'post_author': item.get('user_nickname') or '',
+            'origin_bar': item.get('stockbar_code') or '',
+            'post_url': f'https://guba.eastmoney.com/news,{symbol},{post_id}.html',
+            'bar_name': bar_name,
+        })
+    return posts, total_pages, bar_name
 
 
 class PostCrawler(object):
+    """按页码区间采集帖子列表基本信息。
 
-    def __init__(self, stock_symbol: str):
+    优先解析页面内嵌的 `var article_list` JSON（一次提取 80 条，包含精确年份与数值型阅读量），
+    若站点未内嵌则回退至 DOM 解析。具备单页最大重试上限与异常安全退出保护。
+    """
+
+    MAX_PAGE_RETRY = 3
+
+    def __init__(self, stock_symbol: str, min_interval: float = 0.8):
         self.browser = None
-        self.symbol = stock_symbol
-        self.start = time.time()  # calculate the time cost
+        self.symbol = str(stock_symbol).strip().lower()
+        self.min_interval = max(0.2, float(min_interval))
+        self.start = 0.0
 
     def create_webdriver(self):
-        self.browser = create_driver()  # Chrome / chromedriver 路径见 driver_factory.py
+        self.browser = _safe_create_driver(self.symbol)
 
-        current_dir = os.path.dirname(os.path.abspath(__file__))  # hide the features of crawler/selenium
-        js_file_path = os.path.join(current_dir, 'stealth.min.js')
-        with open(js_file_path) as f:
-            js = f.read()
-        self.browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": js
-        })
+    def restart_webdriver(self):
+        _safe_quit_driver(self.browser)
+        self.browser = None
+        time.sleep(1.0)
+        self.create_webdriver()
 
-    def get_page_num(self):
-        self.browser.get(f'http://guba.eastmoney.com/list,{self.symbol},f_1.html')
-        page_element = self.browser.find_element(By.CSS_SELECTOR, 'ul.paging > li:nth-child(7) > a > span')
-        return int(page_element.text)
+    def _sleep_jitter(self):
+        time.sleep(self.min_interval * random.uniform(0.85, 1.35))
+
+    def get_page_num(self) -> int:
+        url = f'https://guba.eastmoney.com/list,{self.symbol},f_1.html'
+        self.browser.get(url)
+        WebDriverWait(self.browser, 10, poll_frequency=0.5).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, '.listitem, ul.paging'))
+        )
+        payload = extract_article_list(self.browser.page_source or '')
+        if payload and int(payload.get('count') or 0) > 0:
+            return (int(payload['count']) + 79) // 80
+
+        # DOM 兜底：从分页栏所有数字页码中取最大值，避免页数 < 7 时 li:nth-child(7) 报错
+        spans = self.browser.find_elements(By.CSS_SELECTOR, 'ul.paging li a span, ul.paging li span')
+        nums = [int(el.text.strip()) for el in spans if (el.text or '').strip().isdigit()]
+        if nums:
+            return max(nums)
+        return 1
+
+    def _parse_current_list_page(self, current_page: int, dom_parser: PostParser) -> List[dict]:
+        html = self.browser.page_source or ''
+        payload = extract_article_list(html)
+        if payload and payload.get('rc') == 1:
+            posts, _, _ = _parse_articles_from_payload(payload, self.symbol)
+            now = datetime.now()
+            for doc in posts:
+                doc['content_status'] = 'skipped'
+                doc['crawled_at'] = now
+            return posts
+
+        # DOM 兜底
+        list_items = self.browser.find_elements(By.CSS_SELECTOR, '.listitem')
+        if not list_items:
+            raise RuntimeError('页面未找到帖子列表元素（可能被验证拦截或加载超时）')
+        if current_page == 1 and len(list_items) > 1:
+            list_items = list_items[1:]
+        docs = []
+        for li in list_items:
+            dic = dom_parser.parse_post_info(li)
+            if 'guba.eastmoney.com/news' in (dic.get('post_url') or ''):
+                dic['content_status'] = 'skipped'
+                docs.append(dic)
+        return docs
 
     def crawl_post_info(self, page1: int, page2: int):
+        if page1 < 1 or page2 < page1:
+            raise ValueError(f'无效的页码范围: {page1} ~ {page2}')
+
+        self.start = time.time()
+        postdb = MongoAPI('post_info', f'post_{self.symbol}')
+        postdb.ensure_post_indexes()
+        dom_parser = PostParser()
+
+        total_inserted = 0
+        failed_pages: List[int] = []
+
         self.create_webdriver()
-        max_page = self.get_page_num()  # confirm the maximum page number to crawl
-        current_page = page1  # start page
-        stop_page = min(page2, max_page)  # avoid out of the index
-
-        parser = PostParser()  # must be created out of the 'while', as it contains the function about date
-        postdb = MongoAPI('post_info', f'post_{self.symbol}')  # connect the collection
-
-        while current_page <= stop_page:  # use 'while' instead of 'for' is crucial for exception handling
-            time.sleep(abs(random.normalvariate(0, 0.01)))  # random sleep time
-            url = f'http://guba.eastmoney.com/list,{self.symbol},f_{current_page}.html'
-
+        try:
             try:
-                self.browser.get(url)  # many times our crawler is restricted access (especially after 664 pages)
-                dic_list = []
-                list_item = self.browser.find_elements(By.CSS_SELECTOR, '.listitem')  # includes all posts on one page
-                if current_page == 1:
-                    list_item = list_item[1:]  # 剔除首页的置顶帖（开户广告hhh）
-                for li in list_item:  # get each post respectively
-                    dic = parser.parse_post_info(li)
-                    if 'guba.eastmoney.com/news' in dic['post_url']:  # other website is different!
-                        dic_list.append(dic)
-                postdb.insert_many(dic_list)
-                print(f'{self.symbol}: 已经成功爬取第 {current_page} 页帖子基本信息，'
-                      f'进度 {(current_page - page1 + 1)*100/(stop_page - page1 + 1):.2f}%')
-                current_page += 1
+                max_page = self.get_page_num()
+            except Exception as exc:
+                logger.error('%s: 获取总页数失败（%s），任务终止', self.symbol, exc)
+                return
 
-            except Exception as e:
-                print(f'{self.symbol}: 第 {current_page} 页出现了错误 {e}')
-                time.sleep(0.01)
-                self.browser.refresh()
-                self.browser.delete_all_cookies()
-                self.browser.quit()  # if we don't restart the webdriver, our crawler will be restricted access speed
-                self.create_webdriver()  # restart it again!
+            current_page = page1
+            stop_page = min(page2, max_page)
+            total_pages = stop_page - page1 + 1
+            retry_count = 0
 
-        end = time.time()
-        time_cost = end - self.start  # calculate the time cost
-        start_date = postdb.find_last()['post_date']
-        end_date = postdb.find_first()['post_date']  # get the post time range
-        # end_date = mongodb.find_one({}, {'_id': 0, 'post_date': 1})['post_date']  # first post is hottest not newest
+            while current_page <= stop_page:
+                if current_page > page1 or retry_count > 0:
+                    self._sleep_jitter()
+                url = f'https://guba.eastmoney.com/list,{self.symbol},f_{current_page}.html'
+
+                try:
+                    if not (current_page == 1 and retry_count == 0 and self.symbol in (self.browser.current_url or '')):
+                        self.browser.get(url)
+                        WebDriverWait(self.browser, 10, poll_frequency=0.5).until(
+                            EC.presence_of_element_located((By.CSS_SELECTOR, '.listitem'))
+                        )
+                    dic_list = self._parse_current_list_page(current_page, dom_parser)
+                    inserted = postdb.insert_many(dic_list)
+                    total_inserted += inserted
+                    progress = (current_page - page1 + 1) * 100.0 / total_pages
+                    logger.info(
+                        '%s: 第 %d/%d 页采集完成（解析 %d 条，新增入库 %d 条），进度 %.2f%%',
+                        self.symbol, current_page, stop_page, len(dic_list), inserted, progress,
+                    )
+                    current_page += 1
+                    retry_count = 0
+
+                except Exception as exc:
+                    retry_count += 1
+                    backoff = min(15.0, 2.0 ** retry_count)
+                    logger.warning(
+                        '%s: 第 %d 页抓取失败（第 %d/%d 次）: %s，等待 %.1fs 后重试',
+                        self.symbol, current_page, retry_count, self.MAX_PAGE_RETRY, exc, backoff,
+                    )
+                    time.sleep(backoff)
+                    if retry_count >= self.MAX_PAGE_RETRY:
+                        logger.error('%s: 第 %d 页重试达上限，跳过该页', self.symbol, current_page)
+                        failed_pages.append(current_page)
+                        current_page += 1
+                        retry_count = 0
+                        if len(failed_pages) >= 5 and total_inserted == 0:
+                            logger.error('%s: 连续多页失败且无任何数据入库，疑似被风控拦截，提前终止', self.symbol)
+                            break
+                    else:
+                        self.restart_webdriver()
+        finally:
+            _safe_quit_driver(self.browser)
+            self.browser = None
+
+        time_cost = (time.time() - self.start) / 60.0
         row_count = postdb.count_documents()
-        self.browser.quit()
+        first_doc = postdb.find_first()
+        last_doc = postdb.find_last()
 
-        print(f'成功爬取 {self.symbol}股吧共 {stop_page - page1 + 1} 页帖子，总计 {row_count} 条，花费 {time_cost/60:.2f} 分钟')
-        print(f'帖子的时间范围从 {start_date} 到 {end_date}')
+        logger.info(
+            '成功爬取 %s 股吧 %d 页（失败 %d 页），本次新增 %d 条，库内总计 %d 条，耗时 %.2f 分钟',
+            self.symbol, (stop_page - page1 + 1) - len(failed_pages),
+            len(failed_pages), total_inserted, row_count, time_cost,
+        )
+        if first_doc and last_doc:
+            d1 = first_doc.get('post_date') or '-'
+            d2 = last_doc.get('post_date') or '-'
+            logger.info('库内帖子时间范围：%s ~ %s', min(d1, d2), max(d1, d2))
+        if failed_pages:
+            logger.warning('%s: 失败页清单: %s', self.symbol, failed_pages)
 
 
 class CommentCrawler(object):
+    """按日期范围或帖子 _id 范围采集一级与二级评论。"""
 
-    def __init__(self, stock_symbol: str):
+    MAX_POST_RETRY = 2
+    RESTART_THRESHOLD = 5
+
+    def __init__(self, stock_symbol: str, min_interval: float = 0.8):
         self.browser = None
-        self.symbol = stock_symbol
-        self.start = time.time()
-        self.post_df = None  # dataframe about the post_url and post_id
+        self.symbol = str(stock_symbol).strip().lower()
+        self.min_interval = max(0.2, float(min_interval))
+        self.start = 0.0
+        self.posts: List[dict] = []
         self.current_num = 0
 
     def create_webdriver(self):
-        self.browser = create_driver()  # Chrome / chromedriver 路径见 driver_factory.py
-        # self.browser.set_page_load_timeout(2)  # set the timeout restrict
+        self.browser = _safe_create_driver(self.symbol)
 
-        current_dir = os.path.dirname(os.path.abspath(__file__))  # hide the features of crawler/selenium
-        js_file_path = os.path.join(current_dir, 'stealth.min.js')
-        with open(js_file_path) as f:
-            js = f.read()
-        self.browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": js
-        })
+    def restart_webdriver(self):
+        _safe_quit_driver(self.browser)
+        self.browser = None
+        time.sleep(1.0)
+        self.create_webdriver()
 
-    def find_by_date(self, start_date, end_date):
-        # get comment urls through date (used for the first crawl)
-        """
-        :param start_date: '2003-07-21' 字符串格式 ≥
-        :param end_date: '2024-07-21' 字符串格式 ≤
-        """
+    def _sleep_jitter(self):
+        time.sleep(self.min_interval * random.uniform(0.85, 1.35))
+
+    def find_by_date(self, start_date: str, end_date: str):
+        """按发帖日期范围筛选 comment_num > 0 的待采帖子。"""
         postdb = MongoAPI('post_info', f'post_{self.symbol}')
         time_query = {
             'post_date': {'$gte': start_date, '$lte': end_date},
-            'comment_num': {'$ne': 0}  # avoid fetching urls with no comment
+            'comment_num': {'$gt': 0},
         }
-        post_info = postdb.find(time_query, {'_id': 1, 'post_url': 1})  # , 'post_date': 1
-        self.post_df = pd.DataFrame(post_info)
+        cursor = postdb.find(time_query, {'_id': 1, 'post_url': 1}).sort('_id', 1)
+        self.posts = [doc for doc in cursor if doc.get('post_url')]
 
     def find_by_id(self, start_id: int, end_id: int):
-        # get comment urls through post_id (used when crawler is paused accidentally) crawl in batches
-        """
-        :param start_id: 721 整数 ≥
-        :param end_id: 2003 整数 ≤
-        """
+        """按帖子 _id 范围筛选 comment_num > 0 的待采帖子（用于断点续爬）。"""
         postdb = MongoAPI('post_info', f'post_{self.symbol}')
         id_query = {
-            '_id': {'$gte': start_id, '$lte': end_id},
-            'comment_num': {'$ne': 0}  # avoid fetching urls with no comment
+            '_id': {'$gte': int(start_id), '$lte': int(end_id)},
+            'comment_num': {'$gt': 0},
         }
-        post_info = postdb.find(id_query, {'_id': 1, 'post_url': 1})  # , 'post_date': 1
-        self.post_df = pd.DataFrame(post_info)
+        cursor = postdb.find(id_query, {'_id': 1, 'post_url': 1}).sort('_id', 1)
+        self.posts = [doc for doc in cursor if doc.get('post_url')]
+
+    def _fetch_post_comments(self, url: str, post_id: int, parser: CommentParser) -> List[dict]:
+        """打开单个帖子详情页并解析全部评论；导航失败则直接抛异常，绝不读取旧页面 DOM。"""
+        self.browser.get(url)
+        try:
+            WebDriverWait(self.browser, 4.0, poll_frequency=0.25).until(
+                EC.presence_of_element_located((
+                    By.CSS_SELECTOR,
+                    'div.reply_item.cl, div.allReplyList, div.no_reply, div.reply_none'
+                ))
+            )
+        except TimeoutException:
+            # 首次未渲染出评论容器时刷新重试一次；若刷新本身失败则向上抛出，不读残留 DOM
+            self.browser.refresh()
+            try:
+                WebDriverWait(self.browser, 4.0, poll_frequency=0.25).until(
+                    EC.presence_of_element_located((
+                        By.CSS_SELECTOR,
+                        'div.reply_item.cl, div.allReplyList'
+                    ))
+                )
+            except TimeoutException:
+                return []
+
+        reply_items = self.browser.find_elements(
+            By.CSS_SELECTOR,
+            'div.allReplyList > div.replylist_content > div.reply_item.cl'
+        )
+        dic_list: List[dict] = []
+        seq_index = 0
+        for item in reply_items:
+            seq_index += 1
+            dic = parser.parse_comment_info(item, post_id, sub_bool=False, seq_index=seq_index)
+            if dic.get('comment_content'):
+                dic_list.append(dic)
+
+            if parser.judge_sub_comment(item):
+                sub_reply_items = item.find_elements(By.CSS_SELECTOR, 'li.reply_item_l2')
+                for subitem in sub_reply_items:
+                    seq_index += 1
+                    sub_dic = parser.parse_comment_info(
+                        subitem, post_id, sub_bool=True, seq_index=seq_index
+                    )
+                    if sub_dic.get('comment_content'):
+                        dic_list.append(sub_dic)
+        return dic_list
 
     def crawl_comment_info(self):
-        url_df = self.post_df['post_url']
-        id_df = self.post_df['_id']
-        total_num = self.post_df.shape[0]
+        if not self.posts:
+            logger.warning(
+                '%s: 未在 post_%s 中找到符合条件且有评论的帖子，请确认已先采集对应范围的帖子列表',
+                self.symbol, self.symbol,
+            )
+            return
 
-        self.create_webdriver()
+        self.start = time.time()
+        self.current_num = 0
+        total_num = len(self.posts)
+        first_id, last_id = self.posts[0]['_id'], self.posts[-1]['_id']
+
         parser = CommentParser()
         commentdb = MongoAPI('comment_info', f'comment_{self.symbol}')
+        commentdb.ensure_comment_indexes()
 
-        for url in url_df:
-            try:
-                time.sleep(abs(random.normalvariate(0.03, 0.01)))  # random sleep time
+        total_inserted = 0
+        failed_posts: List[int] = []
+        consecutive_failures = 0
 
-                try:  # sometimes the website needs to be refreshed (situation comment is loaded unsuccessfully)
-                    self.browser.get(url)  # this function may also get timeout exception
-                    WebDriverWait(self.browser, 0.2, poll_frequency=0.1).until(
-                        EC.presence_of_element_located((By.CSS_SELECTOR, 'div.reply_item.cl')))
-                except TimeoutException:  # timeout situation
-                    self.browser.refresh()
-                    print('------------ refresh ------------')
-                finally:
-                    reply_items = self.browser.find_elements(By.CSS_SELECTOR, 'div.allReplyList > div.replylist_content > div.reply_item.cl')  # some have hot reply list avoid fetching twice
+        self.create_webdriver()
+        try:
+            for post in self.posts:
+                post_id = post['_id']
+                url = post['post_url']
+                self._sleep_jitter()
 
-                dic_list = []  # as batch insert is more efficient than insert one
-                for item in reply_items:
-                    dic = parser.parse_comment_info(item, id_df.iloc[self.current_num].item())
-                    # save the related post_id
-                    dic_list.append(dic)
+                success = False
+                for attempt in range(1, self.MAX_POST_RETRY + 1):
+                    try:
+                        dic_list = self._fetch_post_comments(url, post_id, parser)
+                        inserted = commentdb.insert_many(dic_list)
+                        total_inserted += inserted
+                        consecutive_failures = 0
+                        success = True
+                        break
+                    except (WebDriverException, Exception) as exc:
+                        logger.warning(
+                            '%s: 帖子 _id=%s 评论抓取异常（第 %d/%d 次）: %s (%s)',
+                            self.symbol, post_id, attempt, self.MAX_POST_RETRY, exc, url,
+                        )
+                        if attempt < self.MAX_POST_RETRY:
+                            time.sleep(1.5 * attempt)
 
-                    if parser.judge_sub_comment(item):  # means it has sub-comments
-                        sub_reply_items = item.find_elements(By.CSS_SELECTOR, 'li.reply_item_l2')
-
-                        for subitem in sub_reply_items:
-                            dic = parser.parse_comment_info(subitem, id_df.iloc[self.current_num].item(), True)
-                            # as it has sub-comments
-                            dic_list.append(dic)
-
-                commentdb.insert_many(dic_list)
                 self.current_num += 1
-                print(f'{self.symbol}: 已成功爬取 {self.current_num} 页评论信息，进度 {self.current_num*100/total_num:.3f}%')
+                if success:
+                    logger.info(
+                        '%s: 已处理 %d/%d 帖评论（进度 %.2f%%，累计新增 %d 条）',
+                        self.symbol, self.current_num, total_num,
+                        self.current_num * 100.0 / total_num, total_inserted,
+                    )
+                else:
+                    failed_posts.append(post_id)
+                    consecutive_failures += 1
+                    logger.error(
+                        '%s: 跳过失败帖 _id=%s（本次应爬 _id 范围 %s ~ %s）',
+                        self.symbol, post_id, first_id, last_id,
+                    )
+                    if consecutive_failures >= self.RESTART_THRESHOLD:
+                        logger.warning('%s: 连续失败 %d 帖，正在重启浏览器会话…', self.symbol, consecutive_failures)
+                        self.restart_webdriver()
+                        consecutive_failures = 0
+        finally:
+            _safe_quit_driver(self.browser)
+            self.browser = None
 
-            except TypeError as e:  # some comment is not allowed to display, just skip it
-                self.current_num += 1
-                print(f'{self.symbol}: 第 {self.current_num} 页出现了错误 {e} （{url}）')  # maybe the invisible comments
-                print(f'应爬取的id范围是 {id_df.iloc[0]} 到 {id_df.iloc[-1]}, id {id_df.iloc[self.current_num - 1]} 出现了错误')
-                self.browser.delete_all_cookies()
-                self.browser.refresh()
-                self.browser.quit()  # restart webdriver if crawler is restricted
-                self.create_webdriver()
-
-        end = time.time()
-        time_cost = end - self.start
+        time_cost = (time.time() - self.start) / 60.0
         row_count = commentdb.count_documents()
-        self.browser.quit()
-        print(f'成功爬取 {self.symbol}股吧 {self.current_num} 页评论，共 {row_count} 条，花费 {time_cost/60:.2f}分钟')
-
-
-# 详情页请求头：不带 Referer 会被风控
-DETAIL_HEADERS = {
-    'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                   '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'),
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'zh-CN,zh;q=0.9',
-    'Referer': 'https://guba.eastmoney.com/',
-}
+        logger.info(
+            '成功处理 %s 股吧 %d/%d 帖评论（失败 %d 帖），本次新增 %d 条，库内总计 %d 条，耗时 %.2f 分钟',
+            self.symbol, total_num - len(failed_posts), total_num,
+            len(failed_posts), total_inserted, row_count, time_cost,
+        )
+        if failed_posts:
+            logger.warning('%s: 失败帖子 _id 清单（共 %d 个）: %s', self.symbol, len(failed_posts), failed_posts[:30])
 
 
 class NoData(Exception):
@@ -213,67 +462,44 @@ class NoData(Exception):
 
 
 class StopCrawl(Exception):
-    """需要人工介入，暂停本次采集（已入库的数据和覆盖进度都保留）。"""
+    """需要人工介入或用户选择停止，暂停本次采集（已入库的数据和覆盖进度都保留）。"""
 
 
 class PostDetailCrawler(object):
-    """按页码区间 + 日期区间采集帖子完整数据：标题、正文、发帖时间、阅读数、评论数。
+    """按发帖日期区间采集帖子完整数据：标题、正文、发帖时间、阅读数、评论数、作者。
 
     工作方式：
-      * 列表页优先用 HTTP 直接取（比浏览器快 10 倍），被风控时才回退到 Selenium；
-      * 详情页用 HTTP 取，数据嵌在 var post_article= 的 JSON 里，不需要渲染；
-      * 详情页用线程池并发抓取（workers 可配），显著缩短总耗时；
-      * 每页处理完把页号写入 MongoDB 的 _crawl_progress 集合，中断后重跑自动续；
-      * 已入库的 _id 自动跳过，重复运行不会产生重复数据。
-
-    页码方向：第 1 页是最新帖，页码越大越旧。要抓 2019-01 ~ 2023-12，
-    需要先确认区间对应的页码（例如第 42400 页约为 2024-01）。
+      * 使用真实 Chrome 浏览器（自动复用持久化配置目录中的登录态）访问列表页与详情页；
+      * 列表页直接解析内嵌 `var article_list` JSON，1 次请求提取 80 条完整元数据；
+      * 起始页通过倍增 + 二分查找自动定位，无需手工测算页号；
+      * 详情页直接解析内嵌 `var post_article` JSON 提取正文并转为纯文本；
+      * 若遇到滑块或验证拦截，自动暂停并加锁提示人工在浏览器窗口完成验证后继续；
+      * 采集进度以"已覆盖时间闭区间列表"持久化在 `_crawl_progress` 集合中：
+        - 先爬旧年份再爬新年份不会误跳过；
+        - 先跑"仅列表"后跑"列表 + 正文"会自动补抓并回填缺失的正文。
     """
 
-    MAX_PAGE_RETRY = 3
-    # 连续失败这么多条就认为被限流，进入冷却
-    FAILURE_THRESHOLD = 6
-
-    def __init__(self, stock_code: str, workers: int = 4, min_interval: float = 1.0):
+    def __init__(self, stock_code: str, min_interval: float = 1.0):
         self.symbol = str(stock_code).strip().lower()
         self.browser = None
-        self.start = time.time()
-        self.workers = max(1, int(workers))
-        # 传输方式固定为浏览器：纯 HTTP 缺少 JS 指纹会被风控拦截，
-        # 且不做任何 HTTP 降级，避免一失败就把 IP 打黑。
-        self.transport = 'browser'
-        # 全局限速：所有线程共用，保证整体不超过 1/min_interval 请求每秒
+        self.start = 0.0
         self.min_interval = max(0.05, float(min_interval))
         self._lock = threading.Lock()
         self._next_at = 0.0
         self.cooldown_until = 0.0
         self.cooldown_seconds = 0
-        self.consecutive_failures = 0
-        self.stats = {'ok': 0, 'failed': 0}
+        self.stats = {'inserted': 0, 'backfilled': 0, 'detail_ok': 0}
 
     # ------------------------------------------------------------------
-    # 浏览器
+    # 浏览器管理
     # ------------------------------------------------------------------
     def create_webdriver(self):
-        try:
-            self.browser = create_driver()
-        except Exception as e:
-            # 配置目录被另一个 Chrome 占用（例如多线程）时退回临时配置
-            print('{}: 登录配置无法启动（{}），改用临时配置'.format(self.symbol, e))
-            self.browser = create_driver(persist_profile=False)
-        self.browser.set_page_load_timeout(60)
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(current_dir, 'stealth.min.js')) as f:
-            js = f.read()
-        self.browser.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': js})
+        self.browser = _safe_create_driver(self.symbol, page_load_timeout=60)
 
     def restart_webdriver(self):
-        try:
-            self.browser.quit()
-        except Exception:
-            pass
+        _safe_quit_driver(self.browser)
         self.browser = None
-        time.sleep(1)
+        time.sleep(1.0)
         self.create_webdriver()
 
     def ensure_browser(self):
@@ -281,23 +507,21 @@ class PostDetailCrawler(object):
             self.create_webdriver()
         return self.browser
 
-    def browser_get(self, url: str, wait_css: str = None) -> str:
-        """打开页面并返回源码；打不开或读不到内容时抛 NoData。
-
-        不再猜测"这是不是验证页"：只要拿不到内容，就当作需要人工处理。
-        """
+    def browser_get(self, url: str, wait_css: Optional[str] = None) -> str:
+        """打开页面并返回源码；打不开或读不到内容时抛 NoData。"""
         self._throttle()
         browser = self.ensure_browser()
         try:
             browser.get(url)
             if wait_css:
                 WebDriverWait(browser, 10, poll_frequency=0.5).until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, wait_css)))
+                    EC.presence_of_element_located((By.CSS_SELECTOR, wait_css))
+                )
             return browser.page_source or ''
         except UnexpectedAlertPresentException:
             raise NoData('页面有弹窗，读不到内容')
-        except Exception as e:
-            detail = getattr(e, 'msg', None) or str(e) or repr(e)
+        except Exception as exc:
+            detail = getattr(exc, 'msg', None) or str(exc) or repr(exc)
             raise NoData('页面打开失败：{}'.format(str(detail).splitlines()[0]))
 
     def read_current_page(self) -> str:
@@ -308,18 +532,10 @@ class PostDetailCrawler(object):
             raise NoData('读不到当前页面（可能仍有弹窗）')
 
     # ------------------------------------------------------------------
-    # 列表页
+    # 人工介入监督与页面抓取
     # ------------------------------------------------------------------
-    def load_list_page(self, page: int):
-        """取列表页并解析；拿不到数据就停下来等你处理。"""
-        list_url = 'https://guba.eastmoney.com/list,{},f_{}.html'.format(self.symbol, page)
-        listing = self.fetch_with_supervision(
-            list_url, lambda html: self.parse_list_page(html, page), '.listitem')
-        if listing is None:
-            raise StopCrawl('第 {} 页按你的选择结束'.format(page))
-        return listing
-
-    def _ask_supervise_choice(self):
+    @staticmethod
+    def _ask_supervise_choice() -> str:
         print('  [1] 继续等（处理完回到这里再按回车）')
         print('  [2] 重启浏览器并重新打开这一页')
         print('  [3] 结束本次运行（进度已保存，下次可续）')
@@ -332,18 +548,15 @@ class PostDetailCrawler(object):
                 return raw
             print('  只能输入 1 / 2 / 3')
 
-    def _wait_enter(self):
+    @staticmethod
+    def _wait_enter() -> None:
         try:
             input('  处理完成后按回车继续… ')
         except EOFError:
             raise StopCrawl('stdin 不可用，无法人工介入')
 
-    def fetch_with_supervision(self, url: str, parse, wait_css: str = None):
-        """取数据；没有数据就停下来等人工，仍拿不到再问你是否重启。
-
-        parse 负责把页面源码转成结果；解析失败同样算"没有数据"。
-        返回 parse 的结果；你选择结束时返回 None。
-        """
+    def fetch_with_supervision(self, url: str, parse, wait_css: Optional[str] = None):
+        """取数据；没有数据就暂停等待人工处理验证，支持多线程下安全串行交互。"""
         while True:
             try:
                 return parse(self.browser_get(url, wait_css))
@@ -352,7 +565,7 @@ class PostDetailCrawler(object):
             except Exception as exc:
                 reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
 
-            # 先等 3 秒再读一次，排除"页面还没渲染完"被误判成没数据
+            # 先等 3 秒再读一次，排除页面尚未渲染完导致的误判
             time.sleep(3)
             try:
                 return parse(self.read_current_page())
@@ -361,104 +574,96 @@ class PostDetailCrawler(object):
             except Exception:
                 pass
 
-            # 仍然没有数据：停下，交给人
-            while True:
-                print()
-                print('=' * 62)
-                print('{}: 没有取到数据（{}）'.format(self.symbol, reason))
-                print('  可能被验证拦截或页面没加载出来，请在浏览器窗口处理')
-                print('  处理完回到这里按回车；仍无效会问你是否重启浏览器')
-                print('  目标页面: {}'.format(url))
-                print('=' * 62)
-                self._wait_enter()
+            # 仍然无数据：加全局交互锁，串行交由人工处理
+            restart_needed = False
+            with _SUPERVISE_LOCK:
+                while True:
+                    print()
+                    print('=' * 62)
+                    print('{}: 没有取到数据（{}）'.format(self.symbol, reason))
+                    print('  可能被验证拦截或页面没加载出来，请在浏览器窗口处理')
+                    print('  处理完回到这里按回车；仍无效会问你是否重启浏览器')
+                    print('  目标页面: {}'.format(url))
+                    print('=' * 62)
+                    self._wait_enter()
 
-                try:
-                    return parse(self.read_current_page())
-                except StopCrawl:
-                    raise
-                except Exception as exc:
-                    reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-                    print('  仍然没有数据（{}）'.format(reason))
-
-                choice = self._ask_supervise_choice()
-                if choice == '3':
-                    return None
-                if choice == '2':
-                    print('{}: 正在重启浏览器…'.format(self.symbol))
                     try:
-                        self.restart_webdriver()
-                    except Exception as e:
-                        print('  重启失败：{}'.format(e))
-                    break          # 回到外层，重新打开 url
-                # 选 1：继续在内层等你再按一次回车
+                        return parse(self.read_current_page())
+                    except StopCrawl:
+                        raise
+                    except Exception as exc:
+                        reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                        print('  仍然没有数据（{}）'.format(reason))
 
-    def parse_list_page(self, page_html: str, page: int):
-        """把内嵌的 article_list 解析成 {posts, total_pages, bar_name, count}。
+                    choice = self._ask_supervise_choice()
+                    if choice == '3':
+                        return None
+                    if choice == '2':
+                        restart_needed = True
+                        break
 
-        posts 里每条已带好标题、发帖时间、阅读数、评论数、作者，
-        这些字段不需要再逐帖开详情页，只有正文需要。
-        """
+            if restart_needed:
+                logger.info('%s: 正在重启浏览器…', self.symbol)
+                try:
+                    self.restart_webdriver()
+                except Exception as exc:
+                    logger.error('%s: 重启浏览器失败：%s', self.symbol, exc)
+
+    # ------------------------------------------------------------------
+    # 列表页与二分定位
+    # ------------------------------------------------------------------
+    def load_list_page(self, page: int) -> dict:
+        list_url = f'https://guba.eastmoney.com/list,{self.symbol},f_{page}.html'
+        listing = self.fetch_with_supervision(
+            list_url, lambda html: self.parse_list_page(html, page), '.listitem'
+        )
+        if listing is None:
+            raise StopCrawl(f'第 {page} 页按你的选择结束')
+        return listing
+
+    def parse_list_page(self, page_html: str, page: int) -> dict:
         payload = extract_article_list(page_html)
         if not payload:
             if '页面不存在' in page_html or '找不到' in page_html:
-                raise StopCrawl('页面不存在，请检查吧代码：{}'.format(self.symbol))
+                raise StopCrawl(f'页面不存在，请检查吧代码：{self.symbol}')
             raise RuntimeError('页面里没有 article_list（可能被风控或页面改版）')
         if payload.get('rc') != 1 or payload.get('error_code'):
             raise RuntimeError('站点返回错误：{}'.format(
-                payload.get('me') or payload.get('error_code')))
-        bar_code = str(payload.get('bar_code') or '')
+                payload.get('me') or payload.get('error_code')
+            ))
+        bar_code = str(payload.get('bar_code') or '').lower()
         if bar_code and bar_code != self.symbol:
             raise StopCrawl(
-                '吧代码不符：页面返回 {}，你填的是 {}。请检查拼写'
-                '（上证指数吧 = zssh000001，深证成指吧 = zssz399001，普通股票为 6 位数字）'.format(
-                    bar_code, self.symbol))
+                f'吧代码不符：页面返回 {bar_code}，你填的是 {self.symbol}。请检查拼写'
+                '（上证指数吧 = zssh000001，深证成指吧 = zssz399001，普通股票为 6 位数字）'
+            )
         count = int(payload.get('count') or 0)
         if count <= 0:
-            raise RuntimeError('站点总帖数异常：{}'.format(count))
-        total_pages = (count + 79) // 80
-        stamps_all = [(item.get('post_publish_time') or '').strip()
-                      for item in (payload.get('re') or [])]
-        stamps_all = [s for s in stamps_all if len(s) >= 19]
-        listing = {'posts': [], 'total_pages': total_pages,
-                   'bar_name': payload.get('bar_name') or '', 'count': count,
-                   'oldest': min(stamps_all) if stamps_all else None,
-                   'newest': max(stamps_all) if stamps_all else None}
+            raise RuntimeError(f'站点总帖数异常：{count}')
+
+        posts, total_pages, bar_name = _parse_articles_from_payload(payload, self.symbol)
+        listing = {
+            'posts': [],
+            'total_pages': total_pages,
+            'bar_name': bar_name,
+            'count': count,
+            'oldest': None,
+            'newest': None,
+        }
         if page > total_pages:
             return listing
 
-        posts = []
-        for item in payload.get('re') or []:
-            if item.get('post_top_status'):
-                continue  # 置顶帖
-            if not item.get('stockbar_code'):
-                continue  # 财富号等非本吧帖，没有常规详情页
-            stamp = (item.get('post_publish_time') or '').strip()
-            if len(stamp) < 19:
-                continue
-            try:
-                post_id = int(item.get('post_id'))
-            except (TypeError, ValueError):
-                continue
-            posts.append({
-                '_id': post_id,
-                'post_title': (item.get('post_title') or '').strip(),
-                'post_date': stamp[:10],
-                'post_time': stamp[11:19],
-                'post_publish_time': stamp,
-                'post_view': int(item.get('post_click_count') or 0),
-                'comment_num': int(item.get('post_comment_count') or 0),
-                'post_author': item.get('user_nickname') or '',
-                'origin_bar': item.get('stockbar_code') or '',
-            })
-
+        # 关键修复：oldest / newest 必须仅从剔除置顶帖与非本吧帖后的有效 posts 中计算！
+        # 否则第 1 页常年挂着的 2010 年置顶老帖会把第 1 页的 oldest 污染成 2010 年，导致整段漏爬。
         stamps = [p['post_publish_time'] for p in posts]
         if stamps != sorted(stamps, reverse=True):
             raise RuntimeError('本页帖子未按发帖时间倒序，页面可能异常')
         listing['posts'] = posts
+        listing['oldest'] = stamps[-1] if stamps else None
+        listing['newest'] = stamps[0] if stamps else None
         return listing
 
-    def probe_page(self, page: int, tries: int = 2):
-        """二分探测时用：多试一次再放弃，避免单次抖动让整次定位失败。"""
+    def probe_page(self, page: int, tries: int = 2) -> Optional[dict]:
         for attempt in range(tries):
             listing = self.load_list_page(page)
             if listing and listing.get('oldest'):
@@ -467,21 +672,29 @@ class PostDetailCrawler(object):
                 time.sleep(2)
         return None
 
-    def find_start_page(self, end_date: str):
-        """二分查找起始页：返回第一个"最早帖日期 <= end_date"的页及内容。
-
-        帖子按发帖时间倒序分页（页号越大越旧），所以先倍增找到跨过 end_date 的
-        页号区间，再二分收敛，全程约 log2(总页数) 次请求（12 万页约 17~20 次）。
-        这样就不需要人工试出"2024-01 在第 42400 页"，也不会被页码漂移影响。
-        """
+    def find_start_page(self, end_date: str) -> Optional[Tuple[int, dict]]:
+        """倍增 + 二分查找起始页：返回第一个"最早帖日期 <= end_date"的页号及内容（含双页核验）。"""
         listing = self.probe_page(1)
         if not listing:
             return None
         total_pages = listing['total_pages']
         if listing['oldest'][:10] <= end_date:
-            return 1, listing
+            # 双重核验：若第 1 页就声称早于 end_date，且总页数 > 1，额外核验第 2 页防止首页异常老帖误导
+            if total_pages > 1 and listing['newest'][:10] > end_date:
+                second = self.probe_page(2)
+                if second and second['oldest'][:10] > end_date:
+                    logger.warning(
+                        '%s: 第 1 页出现异常旧时间戳 (%s)，但第 2 页最早为 %s，忽略第 1 页异常继续二分定位',
+                        self.symbol, listing['oldest'], second['oldest'],
+                    )
+                    low, page, listing = 1, 2, second
+                else:
+                    return 1, listing
+            else:
+                return 1, listing
+        else:
+            low, page = 0, 1
 
-        low, page = 0, 1
         while listing['oldest'][:10] > end_date and page < total_pages:
             low, page = page, min(page * 2, total_pages)
             listing = self.probe_page(page)
@@ -500,222 +713,276 @@ class PostDetailCrawler(object):
                 high, listing = mid, probe
         return high, listing
 
-    def _throttle(self):
-        """全局限速：所有线程共享最小请求间隔，并遵守冷却时间。"""
+    # ------------------------------------------------------------------
+    # 速率控制与详情页正文获取
+    # ------------------------------------------------------------------
+    def _throttle(self) -> None:
+        """全局限速：带随机抖动避免机械固定频率，并遵守冷却时间。"""
         with self._lock:
             now = time.time()
             wait = max(self.cooldown_until, self._next_at) - now
             if wait > 0:
                 time.sleep(wait)
                 now = time.time()
-            self._next_at = now + self.min_interval
+            jittered = self.min_interval * random.uniform(0.85, 1.35)
+            self._next_at = now + jittered
 
-    def _enter_cooldown(self):
-        """检测到被限流：暂停一段时间，后续冷却时间翻倍（上限 10 分钟）。"""
+    def _enter_cooldown(self) -> None:
         with self._lock:
             if time.time() < self.cooldown_until:
                 return
             self.cooldown_seconds = min(self.cooldown_seconds * 2 if self.cooldown_seconds else 60, 600)
             self.cooldown_until = time.time() + self.cooldown_seconds
-        print('{}: 连续失败 {} 条，判定被限流，暂停 {} 秒'.format(
-            self.symbol, self.FAILURE_THRESHOLD, self.cooldown_seconds))
+        logger.warning('%s: 连续失败触发限流保护，冷却暂停 %d 秒', self.symbol, self.cooldown_seconds)
 
-    def http_get(self, url: str) -> str:
-        """【已停用】纯 HTTP 取页面，仅保留用于排查，不参与任何抓取。
-
-        原因：股吧对无 JS 指纹的请求直接返回"身份核实"，降级到 HTTP 只会让 IP 更快被封。
-        """
-        self._throttle()
-        request = urllib.request.Request(url, headers=DETAIL_HEADERS)
-        response = urllib.request.urlopen(request, timeout=20)
-        try:
-            raw = response.read()
-            if response.headers.get('Content-Encoding') == 'gzip':
-                raw = gzip.decompress(raw)
-        finally:
-            response.close()
-        page = raw.decode('utf-8', 'ignore')
-        if '身份核实' in page:
-            raise RuntimeError('被风控（身份核实）')
-        return page
-
-    # ------------------------------------------------------------------
-    # 详情页（只取正文；标题/阅读数/评论数/时间已在列表页拿到）
-    # ------------------------------------------------------------------
-    def fetch_content(self, post_id: int):
-        """取单个帖子的 post_article；拿不到数据就停下等你处理。"""
-        url = 'https://guba.eastmoney.com/news,{},{}.html'.format(self.symbol, post_id)
+    def fetch_content(self, post_id: int) -> dict:
+        url = f'https://guba.eastmoney.com/news,{self.symbol},{post_id}.html'
         article = self.fetch_with_supervision(url, extract_post_article)
         if article is None:
-            raise StopCrawl('第 {} 帖按你的选择结束'.format(post_id))
-        self.stats['ok'] += 1
-        self.consecutive_failures = 0
+            raise StopCrawl(f'第 {post_id} 帖按你的选择结束')
+        self.stats['detail_ok'] += 1
         return article
 
     @staticmethod
     def normalize_date(value: str) -> str:
-        """把日期统一成零填充的 YYYY-MM-DD，避免 2023-1-1 破坏字符串比较。"""
         try:
             return datetime.strptime(str(value).strip(), '%Y-%m-%d').strftime('%Y-%m-%d')
         except (TypeError, ValueError):
-            raise ValueError('日期必须是 YYYY-MM-DD 格式：{!r}'.format(value))
+            raise ValueError(f'日期必须是 YYYY-MM-DD 格式：{value!r}')
+
+    # ------------------------------------------------------------------
+    # 按子区间执行采集
+    # ------------------------------------------------------------------
+    def _crawl_subrange(self, postdb: MongoAPI, progress_key: str,
+                        start_date: str, end_date: str,
+                        with_content: bool, max_pages: int,
+                        pages_crawled_so_far: int) -> int:
+        """采集单个未覆盖日期子区间 [start_date, end_date]，返回本子区间抓取的页数。"""
+        located = self.find_start_page(end_date)
+        if not located:
+            logger.error('%s: 未能定位 %s 的起始页，跳过该子区间', self.symbol, end_date)
+            return 0
+
+        page, listing = located
+        sub_pages = 0
+        page_retry = 0
+        range_high_ts = f'{end_date} 23:59:59'
+        prev_page_oldest: Optional[str] = None
+
+        logger.info(
+            '%s: 子区间 [%s ~ %s] 起始页第 %d 页（本页时间 %s ~ %s），站点共 %d 页',
+            self.symbol, start_date, end_date, page,
+            (listing.get('oldest') or '-')[:19], (listing.get('newest') or '-')[:19],
+            listing['total_pages'],
+        )
+
+        while True:
+            page_start = time.time()
+            if listing is None:
+                page_retry += 1
+                if page_retry <= 3:
+                    self._enter_cooldown()
+                    wait = max(30.0, self.cooldown_until - time.time())
+                    logger.warning(
+                        '%s: 第 %d 页获取失败，等待 %.0f 秒后重试（%d/3）',
+                        self.symbol, page, wait, page_retry,
+                    )
+                    time.sleep(wait)
+                    listing = self.load_list_page(page)
+                    continue
+                logger.error('%s: 第 %d 页反复失败，本次终止，已覆盖进度已保存', self.symbol, page)
+                break
+            page_retry = 0
+
+            posts = listing['posts']
+            in_range = [p for p in posts if start_date <= p['post_date'] <= end_date]
+
+            if with_content:
+                status_map: Dict[int, str] = postdb.existing_status_map([p['_id'] for p in in_range])
+                # 既处理全新帖子，也对之前"仅列表"入库但缺正文（content_status != 'ok'）的帖子补抓正文
+                pending = [p for p in in_range if status_map.get(p['_id']) != 'ok']
+            else:
+                existing = postdb.existing_ids([p['_id'] for p in in_range])
+                status_map = {pid: 'skipped' for pid in existing}
+                pending = [p for p in in_range if p['_id'] not in existing]
+
+            new_docs: List[dict] = []
+            backfill_updates: List[Tuple[int, dict]] = []
+            paused: Optional[StopCrawl] = None
+
+            for post in pending:
+                pid = post['_id']
+                now = datetime.now()
+                if with_content:
+                    try:
+                        article = self.fetch_content(pid)
+                    except StopCrawl as exc:
+                        paused = exc
+                        break
+                    content = html_to_text(article.get('post_content') or '')
+                    if pid in status_map:
+                        backfill_updates.append((pid, {
+                            'post_content': content,
+                            'content_status': 'ok',
+                            'crawled_at': now,
+                        }))
+                    else:
+                        doc = dict(post)
+                        doc['post_content'] = content
+                        doc['content_status'] = 'ok'
+                        doc['crawled_at'] = now
+                        new_docs.append(doc)
+                else:
+                    doc = dict(post)
+                    doc['content_status'] = 'skipped'
+                    doc['crawled_at'] = now
+                    new_docs.append(doc)
+
+            if new_docs:
+                inserted = postdb.insert_many(new_docs)
+                self.stats['inserted'] += inserted
+            for pid, fields in backfill_updates:
+                postdb.update_one({'_id': pid}, fields, upsert=False)
+                self.stats['backfilled'] += 1
+
+            if paused is not None:
+                logger.info(
+                    '%s: %s，本次终止。累计新增 %d 条、回填正文 %d 条，之前页进度已保存。',
+                    self.symbol, paused, self.stats['inserted'], self.stats['backfilled'],
+                )
+                raise paused
+
+            # 若相邻两页之间存在 >= 3 天的站点天然无帖空档，记录下来避免下次误判为漏爬空洞
+            if prev_page_oldest and listing.get('newest'):
+                gap_s = shift_date(listing['newest'][:10], 1)
+                gap_e = shift_date(prev_page_oldest[:10], -1)
+                if gap_s <= gap_e:
+                    d1 = datetime.strptime(gap_s, '%Y-%m-%d').toordinal()
+                    d2 = datetime.strptime(gap_e, '%Y-%m-%d').toordinal()
+                    if d2 - d1 + 1 >= 3:
+                        postdb.record_verified_empty_range(progress_key, gap_s, gap_e)
+
+            # 本页全部完成且确实包含有效时间戳 -> 更新已覆盖区间（空列表页绝不推进覆盖进度）
+            if listing['oldest']:
+                covered_low = max(listing['oldest'], f'{start_date} 00:00:00')
+                if covered_low <= range_high_ts:
+                    postdb.record_covered_range(
+                        progress_key,
+                        start_ts=covered_low,
+                        end_ts=range_high_ts,
+                        with_content=with_content,
+                        total_pages=listing['total_pages'],
+                        updated_at=time.time(),
+                    )
+                prev_page_oldest = listing['oldest']
+
+            sub_pages += 1
+            already_done = len(in_range) - len(pending)
+            logger.info(
+                '%s: 第 %d 页 | 列表 %d 条（区间内 %d，已齐 %d，新增 %d，补正文 %d）| %.1fs | 本页最早 %s',
+                self.symbol, page, len(posts), len(in_range), already_done,
+                len(new_docs), len(backfill_updates),
+                time.time() - page_start, (listing['oldest'] or '-')[:16],
+            )
+
+            # 结束边界双重核验：仅当本页有有效 oldest 且早于 start_date，并经下一页二次确认后才判定完成
+            if listing['oldest'] and listing['oldest'][:10] < start_date:
+                confirmed_done = True
+                if page < listing['total_pages']:
+                    verify_next = self.probe_page(page + 1)
+                    if verify_next and verify_next.get('newest') and verify_next['newest'][:10] >= start_date:
+                        logger.warning(
+                            '%s: 第 %d 页最早为 %s，但第 %d 页最新为 %s（仍 >= %s），继续向下翻页防漏',
+                            self.symbol, page, listing['oldest'], page + 1, verify_next['newest'], start_date,
+                        )
+                        confirmed_done = False
+                        page += 1
+                        listing = verify_next
+                        continue
+                if confirmed_done:
+                    postdb.record_covered_range(
+                        progress_key,
+                        start_ts=f'{start_date} 00:00:00',
+                        end_ts=range_high_ts,
+                        with_content=with_content,
+                        total_pages=listing['total_pages'],
+                        updated_at=time.time(),
+                    )
+                    logger.info('%s: 子区间 [%s ~ %s] 经双页核验已完整覆盖', self.symbol, start_date, end_date)
+                    break
+
+            if page >= listing['total_pages']:
+                logger.info('%s: 已到站点末页（第 %d 页）', self.symbol, page)
+                break
+
+            if max_pages and (pages_crawled_so_far + sub_pages) >= max_pages:
+                logger.info('%s: 已达单次页数上限 %d，进度已保存', self.symbol, max_pages)
+                break
+
+            page += 1
+            listing = self.load_list_page(page)
+
+        return sub_pages
 
     def crawl_by_date(self, start_date: str, end_date: str, with_content: bool = True,
-                      max_pages: int = 0):
-        """按发帖日期区间采集；续采依据是"已覆盖到哪个时间"，与页码无关。"""
+                      max_pages: int = 0) -> bool:
+        """按发帖日期区间采集；自动识别未覆盖子区间与待回填正文的记录。完整跑完返回 True，中途暂停返回 False。"""
         start_date = self.normalize_date(start_date)
         end_date = self.normalize_date(end_date)
         if start_date > end_date:
-            raise ValueError('起始日期不能晚于结束日期：{} > {}'.format(start_date, end_date))
+            raise ValueError(f'起始日期不能晚于结束日期：{start_date} > {end_date}')
 
-        postdb = MongoAPI('post_info', 'post_{}'.format(self.symbol))
-        progress_key = 'post_detail_{}'.format(self.symbol)
+        self.start = time.time()
+        postdb = MongoAPI('post_info', f'post_{self.symbol}')
+        postdb.ensure_post_indexes()
+        progress_key = f'post_detail_{self.symbol}'
 
-        covered_until = postdb.get_progress(progress_key).get('covered_until') or ''
-        if covered_until:
-            try:
-                covered_date = self.normalize_date(str(covered_until)[:10])
-            except ValueError:
-                covered_date = ''
-            if covered_date and covered_date <= start_date:
-                print('{}: 已完整覆盖 {} 及其后的数据，无需采集'.format(self.symbol, start_date))
-                return
-            if covered_date and covered_date <= end_date:
-                print('{}: 已覆盖到 {}，本次只补 {} 之前的部分'.format(
-                    self.symbol, covered_until, covered_date))
-                end_date = covered_date
+        gaps = postdb.get_uncovered_date_ranges(
+            progress_key, start_date, end_date, with_content=with_content
+        )
+        if not gaps:
+            mode_label = '列表 + 正文' if with_content else '列表'
+            logger.info('%s: [%s ~ %s] 的「%s」已完整覆盖，无需重复采集', self.symbol, start_date, end_date, mode_label)
+            return True
 
-        print('{}: 抓取 {} ~ {}，正文={}，间隔={}s'.format(
+        logger.info(
+            '%s: 目标 [%s ~ %s]，正文=%s，基准间隔=%.2fs，待采子区间=%s',
             self.symbol, start_date, end_date,
-            '是' if with_content else '否', self.min_interval))
+            '是' if with_content else '否', self.min_interval, gaps,
+        )
 
-        total_new = 0
-        page_retry = 0
+        total_pages_crawled = 0
+        completed = True
         self.create_webdriver()
         try:
-            located = self.find_start_page(end_date)
-            if not located:
-                print('{}: 未能定位起始页，本次终止'.format(self.symbol))
-                return
-            page, listing = located
-            first_page = page
-            print('{}: 起始页第 {} 页（本页最早 {}），站点共 {} 页'.format(
-                self.symbol, page, listing['oldest'], listing['total_pages']))
-
-            while True:
-                page_start = time.time()
-                if listing is None:
-                    page_retry += 1
-                    if page_retry <= 3:
-                        self._enter_cooldown()
-                        wait = max(30.0, self.cooldown_until - time.time())
-                        print('{}: 第 {} 页连续失败，等待 {:.0f} 秒后重抓（{}/3）'.format(
-                            self.symbol, page, wait, page_retry))
-                        time.sleep(wait)
-                        listing = self.load_list_page(page)
-                        continue
-                    print('{}: 第 {} 页反复失败，本次终止。进度已按时间保存。'.format(self.symbol, page))
+            for sub_start, sub_end in gaps:
+                crawled = self._crawl_subrange(
+                    postdb=postdb,
+                    progress_key=progress_key,
+                    start_date=sub_start,
+                    end_date=sub_end,
+                    with_content=with_content,
+                    max_pages=max_pages,
+                    pages_crawled_so_far=total_pages_crawled,
+                )
+                total_pages_crawled += crawled
+                if max_pages and total_pages_crawled >= max_pages:
+                    completed = False
                     break
-                page_retry = 0
-
-                posts = listing['posts']
-                in_range = [p for p in posts if start_date <= p['post_date'] <= end_date]
-                existing = postdb.existing_ids([p['_id'] for p in in_range])
-                pending = [p for p in in_range if p['_id'] not in existing]
-
-                failed_before = self.stats['failed']
-                docs = []
-                paused = None
-                for post in pending:
-                    content = ''
-                    if with_content:
-                        try:
-                            article = self.fetch_content(post['_id'])
-                        except StopCrawl as exc:
-                            paused = exc
-                            break
-                        if article is None:
-                            continue  # 正文没抓到先不入库，下次重跑会补
-                        content = html_to_text(article.get('post_content') or '')
-                    doc = dict(post)
-                    # 仅列表模式不写正文，省空间也便于以后用标记补抓
-                    if with_content:
-                        doc['post_content'] = content
-                    doc['content_status'] = 'ok' if with_content else 'skipped'
-                    doc['post_url'] = 'https://guba.eastmoney.com/news,{},{}.html'.format(
-                        self.symbol, post['_id'])
-                    doc['bar_name'] = listing['bar_name']
-                    doc['crawled_at'] = datetime.now()
-                    docs.append(doc)
-                page_failed = self.stats['failed'] - failed_before
-
-                # 需要人工验证：把本页已抓到的先入库，然后优雅停下
-                if paused is not None:
-                    if docs:
-                        postdb.insert_many(docs)
-                        total_new += len(docs)
-                    print('{}: {}，本次终止。已入库 {} 条，进度已保存。'.format(
-                        self.symbol, paused, total_new))
-                    break
-
-                # 整页正文全部失败通常是被限流：不推进页码，冷却后重抓同一页
-                if with_content and pending and not docs:
-                    page_retry += 1
-                    if page_retry <= 3:
-                        wait = max(10.0, self.cooldown_until - time.time())
-                        print('{}: 第 {} 页 {} 条正文全部失败，判定被限流，等待 {:.0f} 秒后重抓（{}/3）'.format(
-                            self.symbol, page, len(pending), wait, page_retry))
-                        time.sleep(wait)
-                        continue
-                    print('{}: 第 {} 页连续失败，本次终止。进度已按时间保存。'.format(self.symbol, page))
-                    break
-                page_retry = 0
-
-                if docs:
-                    postdb.insert_many(docs)
-                    total_new += len(docs)
-
-                # 本页处理完 → 该页最早时间之后都已覆盖（不越过本次的 end_date）
-                if listing['oldest']:
-                    covered = min(listing['oldest'], end_date + ' 23:59:59')
-                    postdb.set_progress(progress_key, covered_until=covered,
-                                        total_pages=listing['total_pages'],
-                                        updated_at=time.time())
-
-                print('{}: 第 {} 页 帖子 {} 条（区间内 {}，已入库 {}，入库 {}，正文失败 {}），'
-                      '用时 {:.1f}s，累计 {}，本页最早 {}'.format(
-                          self.symbol, page, len(posts), len(in_range),
-                          len(in_range) - len(pending), len(docs), page_failed,
-                          time.time() - page_start, total_new,
-                          (listing['oldest'] or '-')[:16]))
-
-                if not listing['oldest'] or listing['oldest'][:10] < start_date:
-                    postdb.set_progress(progress_key,
-                                        covered_until=start_date + ' 00:00:00',
-                                        updated_at=time.time())
-                    print('{}: 已覆盖到 {}，采集完成'.format(self.symbol, start_date))
-                    break
-                if page >= listing['total_pages']:
-                    print('{}: 已到站点末页（第 {} 页）'.format(self.symbol, page))
-                    break
-                if max_pages and page - first_page + 1 >= max_pages:
-                    print('{}: 已达单次页数上限 {}，进度已保存'.format(self.symbol, max_pages))
-                    break
-
-                page += 1
-                listing = self.load_list_page(page)
         except StopCrawl as exc:
-            print('{}: {}，本次终止。进度已保存，稍后重跑可续。'.format(self.symbol, exc))
+            completed = False
+            logger.info('%s: %s，本次终止。进度已按区间保存，稍后重跑可自动续采。', self.symbol, exc)
         except KeyboardInterrupt:
-            print('\n{}: 已中断，进度按时间覆盖保存，重跑会自动续'.format(self.symbol))
+            logger.info('%s: 用户中断，已覆盖区间已保存，重跑会自动续采', self.symbol)
             raise
         finally:
-            if self.browser is not None:
-                try:
-                    self.browser.quit()
-                except Exception:
-                    pass
+            _safe_quit_driver(self.browser)
+            self.browser = None
 
-        time_cost = (time.time() - self.start) / 60
-        print('{}: 完成，本次新增 {} 条，详情成功 {} 条、失败 {} 条，用时 {:.2f} 分钟'.format(
-            self.symbol, total_new, self.stats['ok'], self.stats['failed'], time_cost))
+        time_cost = (time.time() - self.start) / 60.0
+        logger.info(
+            '%s: 运行结束 | 新增入库 %d 条，补齐正文 %d 条，详情请求 %d 次，耗时 %.2f 分钟',
+            self.symbol, self.stats['inserted'], self.stats['backfilled'],
+            self.stats['detail_ok'], time_cost,
+        )
+        return completed
